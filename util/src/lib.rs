@@ -378,10 +378,35 @@ impl StackProfile {
     }
 }
 
+enum Counts {
+    Live,
+    Total,
+}
+
 /// Parse a jemalloc profile file, producing a vector of stack traces along with their weights.
+///
+/// The weights are the bytes in use.
 pub fn parse_jeheap<R: BufRead>(
     r: R,
     mappings: Option<&[Mapping]>,
+) -> anyhow::Result<StackProfile> {
+    parse_jeheap_counts(r, mappings, Counts::Live)
+}
+
+/// Like [`parse_jeheap`], but the weights are all the bytes allocated, freed ones included.
+///
+/// jemalloc only keeps these counts with `prof_accum:true`. Without it, the profile is empty.
+pub fn parse_jeheap_alloc<R: BufRead>(
+    r: R,
+    mappings: Option<&[Mapping]>,
+) -> anyhow::Result<StackProfile> {
+    parse_jeheap_counts(r, mappings, Counts::Total)
+}
+
+fn parse_jeheap_counts<R: BufRead>(
+    r: R,
+    mappings: Option<&[Mapping]>,
+    counts: Counts,
 ) -> anyhow::Result<StackProfile> {
     let mut cur_stack = None;
     let mut profile = StackProfile::default();
@@ -421,6 +446,7 @@ pub fn parse_jeheap<R: BufRead>(
                 //
                 // "t*" means summary across all threads; someday we will support per-thread dumps but don't now.
                 // "40274" is the number of sampled allocations (`n_objs` here).
+                // The brackets hold the same two numbers for all allocations since profiling started, with `prof_accum:true`.
                 // On all released versions of jemalloc, "2822125696" is the total number of bytes in those allocations.
                 //
                 // To get the predicted number of total bytes from the sample, we need to un-bias it by following the logic in
@@ -440,12 +466,19 @@ pub fn parse_jeheap<R: BufRead>(
                 // For more details, see this doc: https://github.com/jemalloc/jemalloc/pull/1902
                 //
                 // And this gitter conversation between me (Brennan Vincent) and David Goldblatt: https://gitter.im/jemalloc/jemalloc?at=5f31b673811d3571b3bb9b6b
-                let n_objs: f64 = str::parse(words[1].trim_end_matches(':'))?;
+                let first = match counts {
+                    Counts::Live => 1,
+                    Counts::Total => 3,
+                };
+                let Some([n_objs, bytes]) = words.get(first..first + 2) else {
+                    bail!("Missing counts in line: {line}");
+                };
+                let n_objs: f64 = str::parse(n_objs.trim_matches(['[', ':']))?;
                 // With `prof_accum:true`, jemalloc keeps stacks whose allocations are all freed.
                 if n_objs == 0.0 {
                     continue;
                 }
-                let bytes_in_sampled_objs: f64 = str::parse(words[2])?;
+                let bytes_in_sampled_objs: f64 = str::parse(bytes.trim_end_matches(']'))?;
                 let ratio = (bytes_in_sampled_objs / n_objs) / sampling_rate;
                 let scale_factor = 1.0 / (1.0 - (-ratio).exp());
                 let weight = bytes_in_sampled_objs * scale_factor;
@@ -479,5 +512,14 @@ mod tests {
 
         assert_eq!(profile.stacks.len(), 1);
         assert_eq!(profile.stacks[0].0.addrs, [0x4, 0x3]);
+    }
+
+    #[test]
+    fn parse_jeheap_alloc_reads_total_counts() {
+        let dump = "heap_v2/524288\n@ 0x1 0x2\n  t*: 1: 1048576 [3: 3145728]\n";
+        let live = parse_jeheap(dump.as_bytes(), None).unwrap();
+        let total = parse_jeheap_alloc(dump.as_bytes(), None).unwrap();
+
+        assert_eq!(total.stacks[0].0.weight, 3.0 * live.stacks[0].0.weight);
     }
 }

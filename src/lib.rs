@@ -28,9 +28,9 @@ use tempfile::NamedTempFile;
 use tikv_jemalloc_ctl::raw;
 use tokio::sync::Mutex;
 
-use util::parse_jeheap;
 #[cfg(feature = "flamegraph")]
 pub use util::FlamegraphOptions;
+use util::{parse_jeheap, parse_jeheap_alloc};
 pub use util::{BuildId, Mapping, ProfStartTime, StackProfile, StackProfileIter, WeightedStack};
 
 /// Activate jemalloc profiling.
@@ -172,6 +172,21 @@ impl JemallocProfCtl {
         let profile = self.dump_profile()?;
         let pprof = profile.to_pprof(("inuse_space", "bytes"), ("space", "bytes"), None);
         Ok(pprof)
+    }
+
+    /// Dump a profile of all allocations since profiling started, freed ones included,
+    /// in pprof format (gzipped protobuf) and return a buffer with its contents.
+    ///
+    /// Returns an error if jemalloc does not run with `prof_accum:true`.
+    pub fn dump_alloc_pprof(&mut self) -> anyhow::Result<Vec<u8>> {
+        // SAFETY: "opt.prof_accum" is documented as being readable and returning a bool:
+        // http://jemalloc.net/jemalloc.3.html#opt.prof_accum
+        let prof_accum: bool = unsafe { raw::read(b"opt.prof_accum\0") }?;
+        anyhow::ensure!(prof_accum, "prof_accum:true is not set in malloc_conf");
+
+        let dump_reader = BufReader::new(self.dump()?);
+        let profile = parse_jeheap_alloc(dump_reader, MAPPINGS.as_deref())?;
+        Ok(profile.to_pprof(("alloc_space", "bytes"), ("space", "bytes"), None))
     }
 
     /// Dump a profile flamegraph in SVG format.
